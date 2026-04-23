@@ -496,25 +496,24 @@ def filter_solutions(gen_file: Path, dataset_dir: Path) -> Path:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STAGE 4 — Fine-tune (QLoRA)
+# STAGE 4 — Fine-tune (BF16 LoRA)
 # ─────────────────────────────────────────────────────────────────────────────
 def finetune(
     filtered_file: Path,
     ft_dir: Path,
     base_model: str,
 ) -> Path:
-    _section("STAGE 4 — QLoRA fine-tune")
+    _section("STAGE 4 — BF16 LoRA fine-tune")
     ft_dir.mkdir(parents=True, exist_ok=True)
 
-    torch              = _ml["torch"]
-    load_dataset       = _ml["load_dataset"]
-    AutoTokenizer      = _ml["AutoTokenizer"]
+    torch                = _ml["torch"]
+    load_dataset         = _ml["load_dataset"]
+    AutoTokenizer        = _ml["AutoTokenizer"]
     AutoModelForCausalLM = _ml["AutoModelForCausalLM"]
-    BitsAndBytesConfig = _ml["BitsAndBytesConfig"]
-    TrainingArguments  = _ml["TrainingArguments"]
-    LoraConfig         = _ml["LoraConfig"]
-    SFTTrainer         = _ml["SFTTrainer"]
-    EVAL_STRATEGY_KEY  = _ml["EVAL_STRATEGY_KEY"]
+    TrainingArguments    = _ml["TrainingArguments"]
+    LoraConfig           = _ml["LoraConfig"]
+    SFTTrainer           = _ml["SFTTrainer"]
+    EVAL_STRATEGY_KEY    = _ml["EVAL_STRATEGY_KEY"]
 
     # ── Data ─────────────────────────────────────────────────────────────────
     ds = load_dataset("json", data_files=str(filtered_file), split="train")
@@ -549,25 +548,25 @@ def finetune(
     splits  = ds.train_test_split(test_size=n_eval, seed=42)
     _log(f"Train: {len(splits['train'])}  Eval: {len(splits['test'])}")
 
-    # ── Model (4-bit NF4) ─────────────────────────────────────────────────────
-    bnb = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        bnb_4bit_use_double_quant=True,
-    )
+    # ── Model (bf16, no quantization) ────────────────────────────────────────
+    # Full bf16 LoRA: base model weights in bfloat16, LoRA adapter weights also
+    # in bfloat16. No 4-bit compression — uses ~14 GB VRAM for the 7B model,
+    # well within an A100-80GB budget and avoids quantization noise.
     model = AutoModelForCausalLM.from_pretrained(
-        base_model, quantization_config=bnb, device_map="auto"
+        base_model,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
     )
     model.config.use_cache = False
 
-    # ── LoRA ──────────────────────────────────────────────────────────────────
+    # ── LoRA (adapter weights kept in bf16) ───────────────────────────────────
     peft_cfg = LoraConfig(
         r=64,
         lora_alpha=128,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
+        lora_dtype=torch.bfloat16,
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
                         "gate_proj", "up_proj", "down_proj"],
     )
@@ -575,12 +574,13 @@ def finetune(
     # ── TrainingArguments ─────────────────────────────────────────────────────
     training_kwargs = {
         "output_dir":                    str(ft_dir / "checkpoints"),
-        "per_device_train_batch_size":   1,
-        "per_device_eval_batch_size":    1,
-        "gradient_accumulation_steps":   16,
+        "per_device_train_batch_size":   2,
+        "per_device_eval_batch_size":    2,
+        "gradient_accumulation_steps":   8,
         "learning_rate":                 2e-4,
         "num_train_epochs":              1,
         "bf16":                          True,
+        "gradient_checkpointing":        True,
         "logging_steps":                 10,
         "save_steps":                    200,
         _EVAL_STRATEGY_KEY:              "steps",
